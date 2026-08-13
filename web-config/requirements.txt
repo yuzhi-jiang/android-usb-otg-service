@@ -1,0 +1,4 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+bleak>=0.22
+python-multipart>=0.0.9

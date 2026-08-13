@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EWD104-BT58 配置工具</title>
+<style>
+  :root {
+    --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --border:#2a2f3a;
+    --text:#e6e8ee; --muted:#8a91a0; --accent:#3b82f6; --accent2:#22c55e;
+    --warn:#f59e0b; --err:#ef4444;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"PingFang SC",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:14px 20px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10; }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  header .sub { color:var(--muted); font-size:13px; }
+  button { background:var(--accent); color:#fff; border:0; padding:6px 12px; border-radius:6px; cursor:pointer; font-size:13px; }
+  button:hover { filter:brightness(1.1); }
+  button:disabled { background:#3a3f4b; color:var(--muted); cursor:not-allowed; }
+  button.ghost { background:transparent; border:1px solid var(--border); color:var(--text); }
+  button.sm { padding:3px 8px; font-size:12px; }
+  button.danger { background:var(--err); }
+  input, select { background:var(--panel2); border:1px solid var(--border); color:var(--text); padding:5px 8px; border-radius:6px; font-size:13px; }
+  input[type=checkbox] { accent-color:var(--accent); }
+  .wrap { display:grid; grid-template-columns:1fr 380px; gap:16px; padding:16px 20px; max-width:1400px; margin:0 auto; }
+  .col { display:flex; flex-direction:column; gap:14px; }
+  h2 { font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; margin:0 0 8px; font-weight:600;}
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; }
+  .muted { color:var(--muted); }
+  .small { font-size:12px; }
+  .dev { display:flex; justify-content:space-between; align-items:center; padding:10px; border:1px solid var(--border); border-radius:8px; margin-bottom:8px; }
+  .field { display:flex; align-items:center; gap:8px; margin:6px 0; flex-wrap:wrap; }
+  .field label { width:120px; color:var(--muted); font-size:13px; }
+  .field label.inline { width:auto; display:flex; align-items:center; gap:4px; color:var(--text); }
+  .field .v { font-family:ui-monospace,monospace; font-size:12px; color:#cfd3dc; }
+  .fb { font-size:12px; color:var(--accent2); margin-left:6px; font-family:ui-monospace,monospace; }
+  .fb.err { color:var(--err); }
+  .fb.warn { color:var(--warn); }
+  .bat { padding:1px 7px; border-radius:10px; font-size:12px; font-weight:600; }
+  .bat.fresh { background:#16351f; color:#7ee2a8; }
+  .bat.stale { background:#33321a; color:#d8c87a; }
+  .panel-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid var(--border); }
+  .panel-head .addr { font-family:ui-monospace,monospace; font-size:12px; color:var(--muted); }
+  .note { background:rgba(245,158,11,.1); border:1px solid rgba(245,158,11,.4); color:#fcd9a1; padding:7px 10px; border-radius:6px; font-size:12px; margin-bottom:10px; }
+  .progress { height:16px; background:var(--panel2); border-radius:8px; overflow:hidden; border:1px solid var(--border); margin-top:6px; }
+  .progress > div { height:100%; width:0; background:var(--accent2); transition:width .15s; font-size:11px; color:#fff; text-align:center; line-height:16px; }
+  #logBox { background:#0b0d11; border:1px solid var(--border); border-radius:8px; padding:10px; height:520px; overflow:auto; font-family:ui-monospace,monospace; font-size:12px; line-height:1.5; }
+  #logBox .in { color:#7aa2ff; }
+  #logBox .out { color:#8aa68a; }
+  #logBox .sys { color:var(--muted); }
+  .ota-section { margin-top:12px; padding-top:12px; border-top:1px dashed var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <h1>EWD104-BT58 配置工具</h1>
+  <span class="sub">本地 bleak 服务 · 多设备同时管理</span>
+  <span style="flex:1"></span>
+  <button id="scanBtn" onclick="toggleScan()">开始扫描</button>
+  <span class="sub" id="connInfo"></span>
+</header>
+
+<div class="wrap">
+  <div class="col">
+    <div>
+      <h2>发现的设备</h2>
+      <div id="devices" class="card"></div>
+    </div>
+    <div>
+      <h2>已连接设备 · 配置</h2>
+      <div id="panels" class="col"></div>
+    </div>
+  </div>
+
+  <div class="col">
+    <div>
+      <h2>AT 实时日志</h2>
+      <div id="logBox"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (s, el=document) => el.querySelector(s);
+const $$ = (s, el=document) => [...el.querySelectorAll(s)];
+let devices = [];
+const connected = {}; // address -> {params, channels}
+const NAME_MAX = 11;  // 手册 5.2.5:最大名称 11 字节
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: body ? 'POST' : 'GET',
+    headers: body ? {'Content-Type':'application/json'} : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error((await res.text()).slice(0,200));
+  return res.json();
+}
+const pid = a => 'p' + a.replace(/[^a-z0-9]/gi,'');
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const byteLen = s => new TextEncoder().encode(s).length;
+
+function formatBat(battery, ageS) {
+  if (battery == null) return '<span class="muted small">电量—</span>';
+  let age, cls;
+  if (ageS == null) { age = '缓存'; cls = 'stale'; }
+  else if (ageS < 3) { age = '刚刚'; cls = 'fresh'; }
+  else if (ageS < 60) { age = ageS + 's前'; cls = ageS < 15 ? 'fresh' : 'stale'; }
+  else { age = Math.floor(ageS/60) + '分前'; cls = 'stale'; }
+  return `<span class="bat ${cls}">${battery}% · ${age}</span>`;
+}
+
+function val(params, key) {
+  for (const l of (params[key]||[])) {
+    if (l.startsWith('+OK')||l.startsWith('+ERR')) continue;
+    const i = l.indexOf('=');
+    return i>=0 ? l.slice(i+1) : l;
+  }
+  return '';
+}
+
+function log(msg) {
+  const box = $('#logBox');
+  const cls = msg.includes('>>') ? 'in' : (msg.includes('<<') ? 'out' : 'sys');
+  const div = document.createElement('div');
+  div.className = cls; div.textContent = msg;
+  box.appendChild(div); box.scrollTop = box.scrollHeight;
+}
+
+// ---------- WebSocket ----------
+function wsConnect() {
+  const ws = new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/ws');
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'log') {
+      log(m.msg);
+      const p = m.msg.match(/OTA \d+\/\d+ (\d+)%/);
+      if (p) $$('.otabar').forEach(b => { b.style.width=p[1]+'%'; b.textContent=p[1]+'%'; });
+    }
+  };
+  ws.onclose = () => setTimeout(wsConnect, 1500);
+}
+wsConnect();
+
+// ---------- 名字字节校验 ----------
+function checkName(addr) {
+  const id = pid(addr);
+  const el = document.getElementById(id+'_name');
+  const cnt = document.getElementById(id+'_namecnt');
+  const btn = document.getElementById(id+'_namebtn');
+  if (!el) return;
+  const n = byteLen(el.value);
+  if (n > NAME_MAX) { cnt.textContent = n+'/'+NAME_MAX+' 超长!'; cnt.className='fb err'; btn.disabled = true; }
+  else { cnt.textContent = n+'/'+NAME_MAX; cnt.className='fb'; btn.disabled = false; }
+}
+
+// ---------- 实时扫描 ----------
+let pollTimer = null;
+let scanning = false;
+
+async function toggleScan() { if (scanning) await stopScan(); else await startScan(); }
+
+async function startScan() {
+  try { await fetch('/api/scan/start', {method:'POST'}); } catch(e){}
+  scanning = true;
+  $('#scanBtn').textContent = '停止扫描';
+  log('实时扫描已开启(后台持续扫描,每秒刷新)');
+  pollScan();
+  if (!pollTimer) pollTimer = setInterval(pollScan, 1000);
+}
+
+async function stopScan() {
+  try { await fetch('/api/scan/stop', {method:'POST'}); } catch(e){}
+  scanning = false;
+  $('#scanBtn').textContent = '开始扫描';
+  log('实时扫描已停止');
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+async function pollScan() {
+  try {
+    const r = await api('/api/scan');
+    devices = r.devices;
+    renderDevices();
+    if (!r.running && scanning) { scanning = false; $('#scanBtn').textContent='开始扫描'; }
+  } catch(e){}
+}
+
+function renderDevices() {
+  const box = $('#devices');
+  if (!devices.length) { box.innerHTML = '<p class="muted small">未发现候选。确认信标已上电、靠近电脑后点"扫描设备"。</p>'; return; }
+  box.innerHTML = devices.map(d => {
+    const ib = d.ibeacon
+      ? `iBeacon · UUID <span class="v">${esc(d.ibeacon.uuid)}</span> maj=${d.ibeacon.major} min=${d.ibeacon.minor}`
+      : esc(d.name || '(无名)');
+    const c = connected[d.address];
+    const bat = formatBat(d.battery, d.battery_age_s);
+    return `<div class="dev">
+      <div>
+        <div><b>${esc(d.name || '(无名 iBeacon)')}</b> ${bat} ${c?'<span class="small muted">(连接中·不广播)</span>':''}</div>
+        <div class="muted small">${esc(d.address)} · RSSI ${d.rssi} · ${ib}</div>
+      </div>
+      <button onclick="connect('${esc(d.address)}')" ${c?'disabled':''}>${c?'已连接':'连接并读取'}</button>
+    </div>`;
+  }).join('');
+}
+
+// ---------- 连接 / 断开 ----------
+async function connect(addr) {
+  log(`连接 ${addr} ...`);
+  try {
+    const r = await api('/api/connect', {address: addr});
+    connected[r.address] = {params: r.params, channels: r.channels};
+    renderDevices(); renderPanels(); updateConnInfo();
+  } catch(e) { log('连接失败: '+e.message); alert('连接失败: '+e.message); }
+}
+
+async function disconnect(addr, rescan=false) {
+  try { await api('/api/disconnect', {address: addr}); } catch(e){}
+  delete connected[addr];
+  renderDevices(); renderPanels(); updateConnInfo();
+  log(`已断开 ${addr}`);
+  if (rescan) { log('已断开,后台实时扫描会自动重新发现该设备'); }
+}
+
+async function refresh(addr) {
+  try {
+    const r = await api('/api/connect', {address: addr});   // 已连接 => 直接重读
+    connected[r.address] = {params: r.params, channels: r.channels};
+    // 同步「发现的列表」里这张卡的名字
+    const d = devices.find(x => x.address === addr);
+    if (d) { const nm = val(r.params, 'name'); if (nm) d.name = nm; }
+    renderPanels(); renderDevices();
+    // 可选:写入后自动断开 + 重新扫描
+    const adc = document.getElementById(pid(addr)+'_autodc');
+    if (adc && adc.checked) { await disconnect(addr, true); }
+  } catch(e) { log('读取失败: '+e.message); }
+}
+
+function updateConnInfo() {
+  const n = Object.keys(connected).length;
+  $('#connInfo').textContent = n ? `已连接 ${n} 台` : '';
+}
+
+// ---------- 发送 AT ----------
+async function sendAT(addr, cmd, fbId) {
+  log(`>> ${cmd}  (UI)`);
+  const fb = fbId ? document.getElementById(fbId) : null;
+  try {
+    const r = await api('/api/at', {address: addr, cmd});
+    if (fb) { fb.textContent = r.lines.join(' | ') || '(无应答)'; fb.className='fb'; }
+    return r.lines;
+  } catch(e) { if(fb){fb.textContent='错误:'+e.message; fb.className='fb err';} log('发送失败: '+e.message); }
+}
+
+async function setParam(addr, field) {
+  const id = pid(addr);
+  const v = s => (document.getElementById(id+'_'+s)||{value:''}).value.trim();
+  let cmd = '';
+  switch(field) {
+    case 'name': cmd='AT+NAME='+v('name'); break;
+    case 'mode': cmd='AT+MODE='+v('mode'); break;
+    case 'power': cmd='AT+POWER='+v('power'); break;
+    case 'ads': cmd='AT+ADS='+v('ads_c')+','+v('ads_i'); break;
+    case 'sensorcycle': cmd='AT+SENSORCYCLE='+v('sc'); break;
+    case 'mac': if(!confirm('修改 MAC 后可能需重新识别设备,确认?')) return; cmd='AT+MAC='+v('mac'); break;
+    case 'beacon': cmd='AT+BEACON='+['comp','maj','min','rssi','uuid'].map(v).join(','); break;
+    case 'encrypt': cmd='AT+ENCRYPT='+v('enc_e')+','+v('enc_k'); break;
+    case 'auth': cmd='AT+AUTH='+v('auth_e')+','+v('auth_t')+','+v('auth_p'); break;
+  }
+  const lines = await sendAT(addr, cmd, id+'_fb');
+  // 写入成功(+OK)后:重新读参数,并同步发现列表的名字
+  if (lines && lines.some(l => l.indexOf('+OK') >= 0)) {
+    await refresh(addr);
+  }
+}
+
+async function doReset(addr, restore) {
+  const cmd = restore ? 'AT+RESTORE' : 'AT+RESET';
+  if(!confirm(restore?'恢复出厂设置?所有参数回到默认,设备将复位。':'复位设备?')) return;
+  log(`>> ${cmd} (UI)`);
+  try { await api('/api/at', {address:addr, cmd}); } catch(e){}
+  await disconnect(addr, true);   // 复位后设备会断开,顺便重新扫描
+  log(`${cmd} 已发送,请重新连接。`);
+}
+
+async function doAuth(addr) {
+  const id = pid(addr);
+  const key = document.getElementById(id+'_authkey').value;
+  if(!key){ alert('请输入密钥'); return; }
+  try { await api('/api/auth', {address:addr, key}); log('已写入鉴权密钥'); }
+  catch(e){ log('鉴权失败: '+e.message); }
+}
+
+async function startOTA(addr) {
+  const id = pid(addr);
+  const fileEl = document.getElementById(id+'_otafile');
+  const channel = document.getElementById(id+'_otach').value;
+  if(!fileEl.files.length){ alert('请选择固件 .bin'); return; }
+  const file = fileEl.files[0];
+  const fd = new FormData();
+  fd.append('address', addr); fd.append('channel', channel); fd.append('file', file);
+  const bar = document.getElementById(id+'_otabar');
+  bar.style.width='0%'; bar.textContent='0%';
+  log(`OTA 上传 ${file.name} (${file.size} 字节) → 通道 ${channel}`);
+  try {
+    const res = await fetch('/api/ota', {method:'POST', body: fd});
+    const r = await res.json();
+    if(!res.ok) throw new Error(JSON.stringify(r));
+    log('OTA 流程结束');
+  } catch(e){ log('OTA 失败: '+e.message); }
+}
+
+// ---------- 渲染配置面板 ----------
+function renderPanels() {
+  const box = $('#panels');
+  const addrs = Object.keys(connected);
+  if (!addrs.length) { box.innerHTML = '<p class="muted small">还没有连接的设备。点上方"扫描设备",再"连接并读取"。</p>'; return; }
+  box.innerHTML = addrs.map(a => panelHTML(a, connected[a])).join('');
+  addrs.forEach(a => checkName(a));   // 初始化名字字节计数
+}
+
+function panelHTML(addr, info) {
+  const p = info.params, chs = info.channels, id = pid(addr);
+  const mac = val(p,'mac'), name = val(p,'name'), mode = val(p,'mode'), power = val(p,'power');
+  const ads = (val(p,'ads')||'1,1000').split(','), sc = val(p,'sensorcycle');
+  const beacon = (val(p,'beacon')||',,,,').split(',');
+  const otaChs = chs.filter(c => /77aa$|88aa$/.test(c.uuid))
+    .map(c => `<option value="${c.uuid}">${c.uuid.slice(4,8).toUpperCase()}</option>`);
+  const opts = () => [0,1,2,3,4].map(i=>`<option value="${i}" ${mode==i?'selected':''}>${['iBeacon','UID','URL','TLM','EID'][i]}</option>`).join('');
+  const popts = [0,1,2,3,4,5,6,7,8].map(i=>`<option value="${i}" ${power==i?'selected':''}>${i} dBm</option>`).join('');
+  const nb = byteLen(name);
+
+  return `<div class="card" id="${id}">
+    <div class="note">ⓘ 连接中:设备停止广播,其他工具暂时扫不到。配置完请点【断开】恢复广播(或勾选下方"写入后自动断开")。</div>
+    <div class="panel-head">
+      <div><b>${esc(name)}</b> <span class="addr">${esc(addr)}</span><br>
+        <span class="small muted">MAC <span class="v">${esc(mac)}</span> · 版本 ${esc(val(p,'version'))} · RSSI ${esc(val(p,'rssi'))}</span></div>
+      <div>
+        <button class="ghost sm" onclick="refresh('${esc(addr)}')">重新读取</button>
+        <button class="ghost sm danger" onclick="disconnect('${esc(addr)}',true)">断开</button>
+      </div>
+    </div>
+
+    <div class="field"><label>设备名称</label>
+      <input id="${id}_name" value="${esc(name)}" size="18" oninput="checkName('${esc(addr)}')">
+      <button class="sm" id="${id}_namebtn" onclick="setParam('${esc(addr)}','name')">写入</button>
+      <span class="fb ${nb>NAME_MAX?'err':''}" id="${id}_namecnt">${nb}/${NAME_MAX}${nb>NAME_MAX?' 超长!':''}</span>
+      <span class="fb" id="${id}_fb"></span></div>
+
+    <div class="field"><label>Beacon 模式</label>
+      <select id="${id}_mode">${opts()}</select>
+      <button class="sm" onclick="setParam('${esc(addr)}','mode')">写入</button></div>
+
+    <div class="field"><label>发射功率</label>
+      <select id="${id}_power">${popts}</select>
+      <button class="sm" onclick="setParam('${esc(addr)}','power')">写入</button></div>
+
+    <div class="field"><label>广播参数 ADS</label>
+      连接
+      <select id="${id}_ads_c"><option value="1" ${ads[0]=='1'?'selected':''}>可连接</option><option value="0" ${ads[0]=='0'?'selected':''}>不可连接</option></select>
+      间隔(ms)<input id="${id}_ads_i" value="${esc(ads[1]||'1000')}" size="7">
+      <button class="sm" onclick="setParam('${esc(addr)}','ads')">写入</button>
+      <span class="small muted">(设不可连接后只能复位才能再连)</span></div>
+
+    <div class="field"><label>传感器周期</label>
+      <input id="${id}_sc" value="${esc(sc)}" size="6"> 个广播周期
+      <button class="sm" onclick="setParam('${esc(addr)}','sensorcycle')">写入</button></div>
+
+    <div class="field"><label>iBeacon 参数</label>
+      <span class="small muted">公司/Major/Minor/RSSI/UUID</span></div>
+    <div class="field"><label></label>
+      <input id="${id}_comp" value="${esc(beacon[0]||'004c')}" size="5">
+      <input id="${id}_maj" value="${esc(beacon[1]||'')}" size="5">
+      <input id="${id}_min" value="${esc(beacon[2]||'')}" size="5">
+      <input id="${id}_rssi" value="${esc(beacon[3]||'')}" size="4">
+      <input id="${id}_uuid" value="${esc(beacon[4]||'')}" size="30"></div>
+    <div class="field"><label></label><button class="sm" onclick="setParam('${esc(addr)}','beacon')">写入 BEACON</button></div>
+
+    <div class="field"><label>设备 MAC</label>
+      <input id="${id}_mac" value="${esc(mac)}" size="20">
+      <button class="sm" onclick="setParam('${esc(addr)}','mac')">写入</button></div>
+
+    <div class="field"><label>广播加密</label>
+      <select id="${id}_enc_e"><option value="0">关闭</option><option value="1">开启</option></select>
+      密钥(16字节ASCII)<input id="${id}_enc_k" size="18">
+      <button class="sm" onclick="setParam('${esc(addr)}','encrypt')">写入</button></div>
+
+    <div class="ota-section">
+      <div class="field"><label>OTA 升级</label>
+        固件 <input type="file" id="${id}_otafile" accept=".bin">
+        通道 <select id="${id}_otach">${otaChs.join('')||'<option value="">无候选</option>'}</select>
+        <button class="sm" onclick="startOTA('${esc(addr)}')">开始升级</button></div>
+      <div class="progress"><div class="otabar" id="${id}_otabar">0%</div></div>
+      <div class="small muted">通道默认 77AA;若收不到 E108 ready 请改试 88AA。CRC 按通用 CCITT 计算,失败需调整。</div>
+    </div>
+
+    <div class="ota-section">
+      <div class="field"><label>用户鉴权</label>
+        密钥<input id="${id}_authkey" size="18">
+        <button class="sm" onclick="doAuth('${esc(addr)}')">写入鉴权</button>
+        <span class="small muted">(若设备开了鉴权,先写密钥再发 AT)</span></div>
+      <div class="field"><label>自由 AT</label>
+        <input id="${id}_free" size="24" placeholder="如 AT+EDDYSTONE=URL,01,07,baidu">
+        <button class="sm" onclick="sendAT('${esc(addr)}', document.getElementById('${id}_free').value, '${id}_fb')">发送</button></div>
+      <div class="field"><label>选项</label>
+        <label class="inline"><input type="checkbox" id="${id}_autodc"> 写入后自动断开并重新扫描(便于其他工具立即看到新名字)</label></div>
+      <div class="field"><label></label>
+        <button class="sm" onclick="doReset('${esc(addr)}',false)">复位</button>
+        <button class="sm danger" onclick="doReset('${esc(addr)}',true)">恢复出厂</button></div>
+    </div>
+  </div>`;
+}
+
+// 初始
+renderDevices(); renderPanels();
+startScan();   // 打开页面自动开启实时扫描
+</script>
+</body>
+</html>
